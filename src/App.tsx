@@ -1,15 +1,23 @@
-import React, { useState, useCallback, useEffect } from 'react';
+import React, { useState, useCallback, useEffect, useRef } from 'react';
 import { Header } from './components/Header';
 import { ImageUploader } from './components/ImageUploader';
 import { LoadingIndicator } from './components/LoadingIndicator';
 import { ResultCard } from './components/ResultCard';
+import { BatchQueuePanel } from './components/BatchQueuePanel';
 import {
   analyzeBookImage,
   DEFAULT_MODEL,
   DEFAULT_PROMPT_TEMPLATE,
   normalizeModel,
 } from './services/geminiService';
-import { AppStatus, BookAnalysisResult, AppSettings, HistoryEntry } from './types';
+import {
+  AppStatus,
+  BookAnalysisResult,
+  AppSettings,
+  HistoryEntry,
+  BatchItem,
+  UploadMode,
+} from './types';
 import useLocalStorage from './hooks/useLocalStorage';
 import { SettingsScreen } from './components/SettingsScreen';
 import { HistoryScreen } from './components/HistoryScreen';
@@ -23,7 +31,7 @@ const defaultSettings: AppSettings = {
 
 type ViewState = 'main' | 'history' | 'settings';
 
-const createHistoryThumbnail = (file: File): Promise<string> => {
+const createThumbnail = (file: File, maxSize: number, quality: number): Promise<string> => {
   return new Promise((resolve) => {
     const reader = new FileReader();
     reader.onload = (e) => {
@@ -31,7 +39,6 @@ const createHistoryThumbnail = (file: File): Promise<string> => {
       img.onload = () => {
         const canvas = document.createElement('canvas');
         const ctx = canvas.getContext('2d');
-        const maxSize = 100;
         let width = img.width;
         let height = img.height;
         if (width > height) {
@@ -49,7 +56,7 @@ const createHistoryThumbnail = (file: File): Promise<string> => {
         canvas.height = Math.round(height);
         ctx?.drawImage(img, 0, 0, canvas.width, canvas.height);
         try {
-          resolve(canvas.toDataURL('image/jpeg', 0.5));
+          resolve(canvas.toDataURL('image/jpeg', quality));
         } catch {
           resolve('');
         }
@@ -61,6 +68,8 @@ const createHistoryThumbnail = (file: File): Promise<string> => {
     reader.readAsDataURL(file);
   });
 };
+
+const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
 const App: React.FC = () => {
   const [storageWarning, setStorageWarning] = useState<string | null>(null);
@@ -81,6 +90,29 @@ const App: React.FC = () => {
   const [status, setStatus] = useState<AppStatus>(AppStatus.Idle);
   const [currentResult, setCurrentResult] = useState<BookAnalysisResult | null>(null);
   const [error, setError] = useState<string | null>(null);
+
+  // Batch mode state
+  const [uploadMode, setUploadMode] = useState<UploadMode>('single');
+  const [batchItems, setBatchItems] = useState<BatchItem[]>([]);
+  const [isBatchRunning, setIsBatchRunning] = useState(false);
+  const [viewingFromBatch, setViewingFromBatch] = useState(false);
+
+  const batchItemsRef = useRef<BatchItem[]>(batchItems);
+  const settingsRef = useRef<AppSettings>(settings);
+  const batchDefaultsRef = useRef<{ condition: string; comment: string }>({
+    condition: 'Хорошее',
+    comment: '',
+  });
+  const isProcessingRef = useRef(false);
+  const stopRequestedRef = useRef(false);
+
+  useEffect(() => {
+    batchItemsRef.current = batchItems;
+  }, [batchItems]);
+
+  useEffect(() => {
+    settingsRef.current = settings;
+  }, [settings]);
 
   // Migrate any outdated model saved in localStorage to a currently supported model
   useEffect(() => {
@@ -126,10 +158,11 @@ const App: React.FC = () => {
     root.classList.toggle('dark', isDark);
   }, [settings.theme]);
 
-  // --- Actions ---
+  // --- Single Book Analysis ---
 
   const handleImageAnalysis = useCallback(
     async (files: File[], condition: string, comment: string) => {
+      setViewingFromBatch(false);
       setStatus(AppStatus.Analyzing);
       setCurrentResult(null);
       setError(null);
@@ -138,12 +171,12 @@ const App: React.FC = () => {
 
       try {
         const [thumbnailBase64, result] = await Promise.all([
-          files.length > 0 ? createHistoryThumbnail(files[0]) : Promise.resolve(''),
+          files.length > 0 ? createThumbnail(files[0], 100, 0.5) : Promise.resolve(''),
           analyzeBookImage(files, condition, comment, settings.model, settings.prompt),
         ]);
 
         const newHistoryEntry: HistoryEntry = {
-          id: new Date().toISOString(),
+          id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
           result,
           images: thumbnailBase64 ? [thumbnailBase64] : [],
           timestamp: Date.now(),
@@ -161,13 +194,210 @@ const App: React.FC = () => {
     [settings.model, settings.prompt, setHistory, view]
   );
 
+  // --- Sequential Batch Queue ---
+
+  const updateBatchItems = useCallback((updater: (prev: BatchItem[]) => BatchItem[]) => {
+    const next = updater(batchItemsRef.current);
+    batchItemsRef.current = next;
+    setBatchItems(next);
+  }, []);
+
+  const runBatchLoop = useCallback(async () => {
+    if (isProcessingRef.current) return;
+    isProcessingRef.current = true;
+    stopRequestedRef.current = false;
+    setIsBatchRunning(true);
+
+    try {
+      while (!stopRequestedRef.current) {
+        const nextItem = batchItemsRef.current.find((item) => item.status === 'pending');
+        if (!nextItem) break;
+
+        updateBatchItems((prev) =>
+          prev.map((item) =>
+            item.id === nextItem.id ? { ...item, status: 'processing', error: undefined } : item
+          )
+        );
+
+        try {
+          const [thumbnailBase64, result] = await Promise.all([
+            createThumbnail(nextItem.file, 100, 0.5),
+            analyzeBookImage(
+              [nextItem.file],
+              nextItem.condition,
+              nextItem.comment,
+              settingsRef.current.model,
+              settingsRef.current.prompt
+            ),
+          ]);
+
+          const historyId = `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+          const newHistoryEntry: HistoryEntry = {
+            id: historyId,
+            result,
+            images: thumbnailBase64 ? [thumbnailBase64] : [],
+            timestamp: Date.now(),
+          };
+          setHistory((prevHistory) => [newHistoryEntry, ...prevHistory].slice(0, 50));
+
+          updateBatchItems((prev) =>
+            prev.map((item) =>
+              item.id === nextItem.id
+                ? { ...item, status: 'done', result, historyId, error: undefined }
+                : item
+            )
+          );
+        } catch (err: unknown) {
+          const message = err instanceof Error ? err.message : 'Произошла ошибка при оценке.';
+          updateBatchItems((prev) =>
+            prev.map((item) =>
+              item.id === nextItem.id ? { ...item, status: 'error', error: message } : item
+            )
+          );
+        }
+
+        const hasMore = batchItemsRef.current.some((item) => item.status === 'pending');
+        if (hasMore && !stopRequestedRef.current) {
+          await sleep(350);
+        }
+      }
+    } finally {
+      isProcessingRef.current = false;
+      setIsBatchRunning(false);
+    }
+  }, [setHistory, updateBatchItems]);
+
+  const enqueueBatchFiles = useCallback(
+    (files: File[], condition: string, comment: string, autoStart: boolean) => {
+      const accepted = files.filter((file) => file.type.startsWith('image/'));
+      if (accepted.length === 0) return;
+
+      const existing = batchItemsRef.current;
+      const uniqueFiles = accepted.filter(
+        (file) =>
+          !existing.some(
+            (item) =>
+              item.file.name === file.name &&
+              item.file.size === file.size &&
+              item.file.lastModified === file.lastModified
+          )
+      );
+      if (uniqueFiles.length === 0) return;
+
+      const newItems: BatchItem[] = uniqueFiles.map((file, index) => ({
+        id: `${Date.now()}-${index}-${Math.random().toString(36).slice(2, 7)}`,
+        file,
+        previewUrl: null,
+        condition,
+        comment,
+        status: 'pending',
+      }));
+
+      updateBatchItems((prev) => [...prev, ...newItems]);
+
+      // Generate small previews asynchronously without blocking the queue
+      newItems.forEach((created) => {
+        createThumbnail(created.file, 160, 0.7).then((previewUrl) => {
+          if (!previewUrl) return;
+          updateBatchItems((prev) =>
+            prev.map((item) => (item.id === created.id ? { ...item, previewUrl } : item))
+          );
+        });
+      });
+
+      if (autoStart) {
+        void runBatchLoop();
+      }
+    },
+    [runBatchLoop, updateBatchItems]
+  );
+
+  const handleStartBatch = useCallback(
+    (files: File[], condition: string, comment: string) => {
+      batchDefaultsRef.current = { condition, comment };
+      setUploadMode('batch');
+      setViewingFromBatch(false);
+      setStatus(AppStatus.Idle);
+      setCurrentResult(null);
+      setError(null);
+      enqueueBatchFiles(files, condition, comment, true);
+    },
+    [enqueueBatchFiles]
+  );
+
+  const handleAddFilesToBatch = useCallback(
+    (files: File[]) => {
+      enqueueBatchFiles(
+        files,
+        batchDefaultsRef.current.condition,
+        batchDefaultsRef.current.comment,
+        isProcessingRef.current
+      );
+    },
+    [enqueueBatchFiles]
+  );
+
+  const handleStopBatch = useCallback(() => {
+    stopRequestedRef.current = true;
+  }, []);
+
+  const handleRetryBatchItem = useCallback(
+    (id: string) => {
+      updateBatchItems((prev) =>
+        prev.map((item) =>
+          item.id === id ? { ...item, status: 'pending', error: undefined } : item
+        )
+      );
+      void runBatchLoop();
+    },
+    [runBatchLoop, updateBatchItems]
+  );
+
+  const handleRetryAllBatchErrors = useCallback(() => {
+    updateBatchItems((prev) =>
+      prev.map((item) =>
+        item.status === 'error' ? { ...item, status: 'pending', error: undefined } : item
+      )
+    );
+    void runBatchLoop();
+  }, [runBatchLoop, updateBatchItems]);
+
+  const handleRemoveBatchItem = useCallback(
+    (id: string) => {
+      updateBatchItems((prev) => prev.filter((item) => item.id !== id));
+    },
+    [updateBatchItems]
+  );
+
+  const handleClearBatch = useCallback(() => {
+    stopRequestedRef.current = true;
+    updateBatchItems(() => []);
+    setViewingFromBatch(false);
+  }, [updateBatchItems]);
+
+  const handleOpenBatchResult = useCallback((item: BatchItem) => {
+    if (!item.result) return;
+    setCurrentResult(item.result);
+    setViewingFromBatch(true);
+    setStatus(AppStatus.Success);
+    navigateTo('main');
+  }, []);
+
+  const handleBackToBatch = useCallback(() => {
+    setViewingFromBatch(false);
+    setCurrentResult(null);
+    setStatus(AppStatus.Idle);
+  }, []);
+
   const handleReset = useCallback(() => {
+    setViewingFromBatch(false);
     setStatus(AppStatus.Idle);
     setCurrentResult(null);
     setError(null);
   }, []);
 
   const viewHistoryItem = (item: HistoryEntry) => {
+    setViewingFromBatch(false);
     setCurrentResult(item.result);
     setStatus(AppStatus.Success);
     navigateTo('main');
@@ -175,12 +405,20 @@ const App: React.FC = () => {
 
   // --- Render ---
 
+  const batchDoneCount = batchItems.filter((i) => i.status === 'done').length;
+
   const renderMainView = () => {
     switch (status) {
       case AppStatus.Analyzing:
         return <LoadingIndicator />;
       case AppStatus.Success:
-        return currentResult ? <ResultCard result={currentResult} onReset={handleReset} /> : null;
+        return currentResult ? (
+          <ResultCard
+            result={currentResult}
+            onReset={handleReset}
+            onBackToBatch={viewingFromBatch && batchItems.length > 0 ? handleBackToBatch : undefined}
+          />
+        ) : null;
       case AppStatus.Error:
         return (
           <div className="w-full max-w-lg mx-auto text-center p-6 bg-red-50 dark:bg-red-900/50 border border-red-200 dark:border-red-800 rounded-lg">
@@ -196,7 +434,32 @@ const App: React.FC = () => {
         );
       case AppStatus.Idle:
       default:
-        return <ImageUploader onAnalyze={handleImageAnalysis} disabled={false} />;
+        if (batchItems.length > 0) {
+          return (
+            <BatchQueuePanel
+              items={batchItems}
+              isRunning={isBatchRunning}
+              onStart={() => void runBatchLoop()}
+              onStop={handleStopBatch}
+              onRetryItem={handleRetryBatchItem}
+              onRetryAllErrors={handleRetryAllBatchErrors}
+              onRemoveItem={handleRemoveBatchItem}
+              onAddFiles={handleAddFilesToBatch}
+              onOpenResult={handleOpenBatchResult}
+              onClear={handleClearBatch}
+              onOpenHistory={() => navigateTo('history')}
+            />
+          );
+        }
+        return (
+          <ImageUploader
+            mode={uploadMode}
+            onModeChange={setUploadMode}
+            onAnalyze={handleImageAnalysis}
+            onStartBatch={handleStartBatch}
+            disabled={false}
+          />
+        );
     }
   };
 
@@ -216,6 +479,19 @@ const App: React.FC = () => {
             className="font-bold hover:opacity-75"
           >
             &times;
+          </button>
+        </div>
+      )}
+      {isBatchRunning && status !== AppStatus.Idle && (
+        <div className="bg-indigo-50 dark:bg-indigo-900/30 border-b border-indigo-200 dark:border-indigo-800 px-4 py-2 text-sm text-indigo-800 dark:text-indigo-200 flex items-center justify-center gap-3">
+          <span>
+            Пакетная оценка: готово {batchDoneCount} из {batchItems.length}
+          </span>
+          <button
+            onClick={handleBackToBatch}
+            className="font-semibold underline hover:opacity-80"
+          >
+            К очереди
           </button>
         </div>
       )}

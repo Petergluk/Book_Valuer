@@ -2,9 +2,13 @@ import React, { useState, useRef, useCallback, useEffect } from 'react';
 import { UploadIcon } from './icons/UploadIcon';
 import { CameraIcon } from './icons/CameraIcon';
 import { CameraModal } from './CameraModal';
+import { UploadMode } from '../types';
 
 interface ImageUploaderProps {
+  mode: UploadMode;
+  onModeChange: (mode: UploadMode) => void;
   onAnalyze: (files: File[], condition: string, comment: string) => void;
+  onStartBatch: (files: File[], condition: string, comment: string) => void;
   disabled: boolean;
 }
 
@@ -14,7 +18,8 @@ interface Thumbnail {
   previewUrl: string | null; // null while generating
 }
 
-const MAX_FILES = 5;
+const SINGLE_MAX_FILES = 5;
+const BATCH_MAX_FILES = 20;
 const THUMBNAIL_MAX_DIMENSION = 300; // max width/height for thumbnails in pixels
 
 // --- Helper Components ---
@@ -73,7 +78,13 @@ const createThumbnail = (file: File): Promise<string> => {
   });
 };
 
-export const ImageUploader: React.FC<ImageUploaderProps> = ({ onAnalyze, disabled }) => {
+export const ImageUploader: React.FC<ImageUploaderProps> = ({
+  mode,
+  onModeChange,
+  onAnalyze,
+  onStartBatch,
+  disabled,
+}) => {
   const [thumbnails, setThumbnails] = useState<Thumbnail[]>([]);
   const [condition, setCondition] = useState<string>('Хорошее');
   const [comment, setComment] = useState<string>('');
@@ -82,63 +93,80 @@ export const ImageUploader: React.FC<ImageUploaderProps> = ({ onAnalyze, disable
   const fileInputRef = useRef<HTMLInputElement>(null);
   const thumbnailsRef = useRef<Thumbnail[]>(thumbnails);
 
+  const maxFiles = mode === 'batch' ? BATCH_MAX_FILES : SINGLE_MAX_FILES;
+
   useEffect(() => {
     thumbnailsRef.current = thumbnails;
   }, [thumbnails]);
 
-  const handleFiles = useCallback(async (rawFiles: FileList | File[] | null) => {
-    if (!rawFiles) return;
+  const handleModeSwitch = (nextMode: UploadMode) => {
+    if (nextMode === mode) return;
     setNotice(null);
-
-    const existing = thumbnailsRef.current;
-    const newFilesArray = Array.isArray(rawFiles) ? rawFiles : Array.from(rawFiles);
-    const acceptedFiles = newFilesArray.filter((file) => file.type.startsWith('image/'));
-
-    if (acceptedFiles.length < newFilesArray.length) {
-      setNotice('Некоторые файлы пропущены — поддерживаются только изображения.');
+    if (nextMode === 'single' && thumbnailsRef.current.length > SINGLE_MAX_FILES) {
+      const trimmed = thumbnailsRef.current.slice(0, SINGLE_MAX_FILES);
+      thumbnailsRef.current = trimmed;
+      setThumbnails(trimmed);
+      setNotice(`В режиме одной книги можно загрузить до ${SINGLE_MAX_FILES} фото — лишние скрыты.`);
     }
+    onModeChange(nextMode);
+  };
 
-    const uniqueNewFiles = acceptedFiles.filter(
-      (newFile) =>
-        !existing.some(
-          (thumb) =>
-            thumb.file.name === newFile.name &&
-            thumb.file.size === newFile.size &&
-            thumb.file.lastModified === newFile.lastModified
-        )
-    );
+  const handleFiles = useCallback(
+    async (rawFiles: FileList | File[] | null) => {
+      if (!rawFiles) return;
+      setNotice(null);
 
-    if (existing.length + uniqueNewFiles.length > MAX_FILES) {
-      setNotice(`Можно загрузить не более ${MAX_FILES} фотографий.`);
-      const remainingSlots = Math.max(0, MAX_FILES - existing.length);
-      uniqueNewFiles.splice(remainingSlots);
-    }
+      const existing = thumbnailsRef.current;
+      const newFilesArray = Array.isArray(rawFiles) ? rawFiles : Array.from(rawFiles);
+      const acceptedFiles = newFilesArray.filter((file) => file.type.startsWith('image/'));
 
-    if (uniqueNewFiles.length === 0) return;
-
-    const placeholderThumbnails: Thumbnail[] = uniqueNewFiles.map((file) => ({
-      id: `${file.name}-${file.size}-${file.lastModified}`,
-      file,
-      previewUrl: null,
-    }));
-
-    const nextThumbnails = [...existing, ...placeholderThumbnails];
-    thumbnailsRef.current = nextThumbnails;
-    setThumbnails(nextThumbnails);
-
-    placeholderThumbnails.forEach(async (placeholder) => {
-      try {
-        const previewUrl = await createThumbnail(placeholder.file);
-        setThumbnails((prev) =>
-          prev.map((t) => (t.id === placeholder.id ? { ...t, previewUrl } : t))
-        );
-      } catch (error) {
-        console.error('Error creating thumbnail:', error);
-        setNotice(`Не удалось обработать изображение «${placeholder.file.name}».`);
-        setThumbnails((prev) => prev.filter((t) => t.id !== placeholder.id));
+      if (acceptedFiles.length < newFilesArray.length) {
+        setNotice('Некоторые файлы пропущены — поддерживаются только изображения.');
       }
-    });
-  }, []);
+
+      const uniqueNewFiles = acceptedFiles.filter(
+        (newFile) =>
+          !existing.some(
+            (thumb) =>
+              thumb.file.name === newFile.name &&
+              thumb.file.size === newFile.size &&
+              thumb.file.lastModified === newFile.lastModified
+          )
+      );
+
+      if (existing.length + uniqueNewFiles.length > maxFiles) {
+        setNotice(`Можно загрузить не более ${maxFiles} фотографий.`);
+        const remainingSlots = Math.max(0, maxFiles - existing.length);
+        uniqueNewFiles.splice(remainingSlots);
+      }
+
+      if (uniqueNewFiles.length === 0) return;
+
+      const placeholderThumbnails: Thumbnail[] = uniqueNewFiles.map((file) => ({
+        id: `${file.name}-${file.size}-${file.lastModified}`,
+        file,
+        previewUrl: null,
+      }));
+
+      const nextThumbnails = [...existing, ...placeholderThumbnails];
+      thumbnailsRef.current = nextThumbnails;
+      setThumbnails(nextThumbnails);
+
+      placeholderThumbnails.forEach(async (placeholder) => {
+        try {
+          const previewUrl = await createThumbnail(placeholder.file);
+          setThumbnails((prev) =>
+            prev.map((t) => (t.id === placeholder.id ? { ...t, previewUrl } : t))
+          );
+        } catch (error) {
+          console.error('Error creating thumbnail:', error);
+          setNotice(`Не удалось обработать изображение «${placeholder.file.name}».`);
+          setThumbnails((prev) => prev.filter((t) => t.id !== placeholder.id));
+        }
+      });
+    },
+    [maxFiles]
+  );
 
   const handleFileChange = (event: React.ChangeEvent<HTMLInputElement>) => {
     handleFiles(event.target.files);
@@ -164,7 +192,10 @@ export const ImageUploader: React.FC<ImageUploaderProps> = ({ onAnalyze, disable
 
   const handleSubmit = () => {
     const files = thumbnails.map((t) => t.file);
-    if (files.length > 0) {
+    if (files.length === 0) return;
+    if (mode === 'batch') {
+      onStartBatch(files, condition, comment);
+    } else {
       onAnalyze(files, condition, comment);
     }
   };
@@ -191,6 +222,49 @@ export const ImageUploader: React.FC<ImageUploaderProps> = ({ onAnalyze, disable
         />
       )}
 
+      {/* Mode Switcher */}
+      <div className="space-y-2">
+        <div
+          className="grid grid-cols-2 p-1 bg-slate-100 dark:bg-slate-800 rounded-lg"
+          role="tablist"
+          aria-label="Режим загрузки"
+        >
+          <button
+            type="button"
+            role="tab"
+            aria-selected={mode === 'single'}
+            onClick={() => handleModeSwitch('single')}
+            disabled={disabled}
+            className={`py-2 px-3 rounded-md text-sm font-semibold transition-all ${
+              mode === 'single'
+                ? 'bg-white dark:bg-slate-900 text-indigo-600 dark:text-indigo-400 shadow-sm'
+                : 'text-slate-600 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-200'
+            }`}
+          >
+            Одна книга
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={mode === 'batch'}
+            onClick={() => handleModeSwitch('batch')}
+            disabled={disabled}
+            className={`py-2 px-3 rounded-md text-sm font-semibold transition-all ${
+              mode === 'batch'
+                ? 'bg-white dark:bg-slate-900 text-indigo-600 dark:text-indigo-400 shadow-sm'
+                : 'text-slate-600 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-200'
+            }`}
+          >
+            Пакетный режим
+          </button>
+        </div>
+        {mode === 'batch' && (
+          <p className="text-xs text-center text-slate-500 dark:text-slate-400">
+            1 фото = 1 книга. Фото оцениваются по очереди и сразу сохраняются в историю.
+          </p>
+        )}
+      </div>
+
       <div className="space-y-4">
         {thumbnails.length === 0 ? (
           <div
@@ -202,7 +276,9 @@ export const ImageUploader: React.FC<ImageUploaderProps> = ({ onAnalyze, disable
               <div className="text-center space-y-1">
                 <UploadIcon className="w-12 h-12 mx-auto mb-2 text-slate-400" />
                 <p className="font-semibold hidden sm:block">Перетащите фото сюда</p>
-                <p className="font-semibold block sm:hidden">Загрузите фото книги</p>
+                <p className="font-semibold block sm:hidden">
+                  {mode === 'batch' ? 'Загрузите фото разных книг' : 'Загрузите фото книги'}
+                </p>
                 <p className="text-xs hidden sm:block">или выберите способ загрузки</p>
               </div>
 
@@ -224,12 +300,16 @@ export const ImageUploader: React.FC<ImageUploaderProps> = ({ onAnalyze, disable
                   Камера
                 </button>
               </div>
-              <p className="text-[10px] text-slate-400">До {MAX_FILES} фото</p>
+              <p className="text-[10px] text-slate-400">
+                {mode === 'batch'
+                  ? `До ${maxFiles} книг за раз`
+                  : `До ${maxFiles} фото`}
+              </p>
             </div>
           </div>
         ) : (
           <div className="space-y-4">
-            <div className="grid grid-cols-3 gap-4">
+            <div className={`grid gap-3 ${mode === 'batch' ? 'grid-cols-4 sm:grid-cols-5' : 'grid-cols-3'}`}>
               {thumbnails.map((thumb) => (
                 <div key={thumb.id} className="relative group aspect-square bg-slate-100 dark:bg-slate-800 rounded-lg shadow-md overflow-hidden">
                   {thumb.previewUrl ? (
@@ -243,19 +323,19 @@ export const ImageUploader: React.FC<ImageUploaderProps> = ({ onAnalyze, disable
                     aria-label={`Удалить изображение ${thumb.file.name}`}
                     className="absolute top-1 right-1 p-1 bg-black/60 backdrop-blur-sm rounded-full text-white hover:bg-black/80 transition-all opacity-100 disabled:hidden"
                   >
-                    <XIcon className="w-4 h-4" />
+                    <XIcon className="w-3.5 h-3.5" />
                   </button>
                 </div>
               ))}
 
-              {thumbnails.length < MAX_FILES && !disabled && (
+              {thumbnails.length < maxFiles && !disabled && (
                 <>
                   <button
                     onClick={openFileDialog}
                     aria-label="Загрузить файл"
                     className="flex flex-col items-center justify-center aspect-square border-2 border-dashed border-slate-300 dark:border-slate-600 rounded-lg text-slate-500 dark:text-slate-400 hover:border-indigo-500 dark:hover:border-indigo-500 hover:text-indigo-500 dark:hover:text-indigo-400 transition-colors"
                   >
-                    <UploadIcon className="w-6 h-6 mb-1" />
+                    <UploadIcon className="w-5 h-5 mb-1" />
                     <span className="text-[10px]">Файл</span>
                   </button>
 
@@ -264,12 +344,17 @@ export const ImageUploader: React.FC<ImageUploaderProps> = ({ onAnalyze, disable
                     aria-label="Сделать фото"
                     className="flex flex-col items-center justify-center aspect-square border-2 border-dashed border-slate-300 dark:border-slate-600 rounded-lg text-slate-500 dark:text-slate-400 hover:border-indigo-500 dark:hover:border-indigo-500 hover:text-indigo-500 dark:hover:text-indigo-400 transition-colors"
                   >
-                    <CameraIcon className="w-6 h-6 mb-1" />
+                    <CameraIcon className="w-5 h-5 mb-1" />
                     <span className="text-[10px]">Камера</span>
                   </button>
                 </>
               )}
             </div>
+            {mode === 'batch' && (
+              <p className="text-xs text-slate-500 dark:text-slate-400 text-right">
+                Выбрано книг: {thumbnails.length} из {maxFiles}
+              </p>
+            )}
           </div>
         )}
 
@@ -283,7 +368,7 @@ export const ImageUploader: React.FC<ImageUploaderProps> = ({ onAnalyze, disable
       <div className="space-y-4">
         <div className="space-y-2">
           <label htmlFor="condition-select" className="block text-sm font-medium text-slate-700 dark:text-slate-300">
-            Состояние книги
+            {mode === 'batch' ? 'Состояние по умолчанию' : 'Состояние книги'}
           </label>
           <select
             id="condition-select"
@@ -301,14 +386,20 @@ export const ImageUploader: React.FC<ImageUploaderProps> = ({ onAnalyze, disable
 
         <div className="space-y-2">
           <label htmlFor="user-comment" className="block text-sm font-medium text-slate-700 dark:text-slate-300">
-            Дополнительный комментарий (опционально)
+            {mode === 'batch'
+              ? 'Общий комментарий (опционально)'
+              : 'Дополнительный комментарий (опционально)'}
           </label>
           <textarea
             id="user-comment"
             value={comment}
             onChange={(e) => setComment(e.target.value)}
             disabled={disabled}
-            placeholder="Например: 'Обрати внимание на автограф', 'Надорван корешок'..."
+            placeholder={
+              mode === 'batch'
+                ? "Например: 'Книги из домашней библиотеки, чистые'"
+                : "Например: 'Обрати внимание на автограф', 'Надорван корешок'..."
+            }
             className="w-full px-3 py-2 bg-white dark:bg-slate-800 border border-slate-300 dark:border-slate-600 rounded-md shadow-sm focus:outline-none focus:ring-indigo-500 focus:border-indigo-500 disabled:opacity-50 resize-y"
             rows={2}
           />
@@ -320,7 +411,11 @@ export const ImageUploader: React.FC<ImageUploaderProps> = ({ onAnalyze, disable
         disabled={thumbnails.length === 0 || disabled}
         className="w-full px-6 py-3 bg-indigo-600 text-white font-semibold rounded-lg shadow-md hover:bg-indigo-700 focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-indigo-500 transition-all disabled:bg-indigo-400 dark:disabled:bg-indigo-800 disabled:cursor-not-allowed"
       >
-        Оценить книгу
+        {mode === 'batch'
+          ? thumbnails.length > 0
+            ? `Оценить по очереди (${thumbnails.length})`
+            : 'Оценить по очереди'
+          : 'Оценить книгу'}
       </button>
     </div>
   );

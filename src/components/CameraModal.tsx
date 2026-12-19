@@ -36,7 +36,9 @@ export const CameraModal: React.FC<CameraModalProps> = ({ onCapture, onClose }) 
     
     // Device management
     const [devices, setDevices] = useState<MediaDeviceInfo[]>([]);
-    const [activeDeviceId, setActiveDeviceId] = useState<string | null>(null);
+    // Only changes when the user explicitly switches cameras — prevents a double getUserMedia() call on mount
+    const [requestedDeviceId, setRequestedDeviceId] = useState<string | null>(null);
+    const currentDeviceIdRef = useRef<string | null>(null);
 
     // Initialize Camera and enumerate devices
     useEffect(() => {
@@ -45,15 +47,15 @@ export const CameraModal: React.FC<CameraModalProps> = ({ onCapture, onClose }) 
 
         const startCamera = async () => {
             try {
-                // Stop any existing stream tracks before starting a new one
                 if (streamRef.current) {
                     streamRef.current.getTracks().forEach(track => track.stop());
+                    streamRef.current = null;
                 }
 
                 const constraints: MediaStreamConstraints = {
-                    video: activeDeviceId 
-                        ? { deviceId: { exact: activeDeviceId }, width: { ideal: 1920 }, height: { ideal: 1080 } }
-                        : { facingMode: 'environment', width: { ideal: 1920 }, height: { ideal: 1080 } }, // Default preference
+                    video: requestedDeviceId
+                        ? { deviceId: { exact: requestedDeviceId }, width: { ideal: 1920 }, height: { ideal: 1080 } }
+                        : { facingMode: 'environment', width: { ideal: 1920 }, height: { ideal: 1080 } },
                     audio: false
                 };
 
@@ -61,7 +63,6 @@ export const CameraModal: React.FC<CameraModalProps> = ({ onCapture, onClose }) 
                 try {
                     newStream = await navigator.mediaDevices.getUserMedia(constraints);
                 } catch (err) {
-                    // Fallback for laptops or if constraints fail
                     console.warn("Constraints failed, retrying with basic config", err);
                     newStream = await navigator.mediaDevices.getUserMedia({ video: true });
                 }
@@ -78,23 +79,17 @@ export const CameraModal: React.FC<CameraModalProps> = ({ onCapture, onClose }) 
                 }
                 setError(null);
 
-                // Enumerate devices if we haven't yet, or update active ID
-                const deviceList = await navigator.mediaDevices.enumerateDevices();
-                const videoInputs = deviceList.filter(d => d.kind === 'videoinput');
-                
-                if (mounted) {
-                    setDevices(videoInputs);
-                    
-                    // Update activeDeviceId to match what we actually got if not set
-                    if (!activeDeviceId) {
-                        const videoTrack = newStream.getVideoTracks()[0];
-                        const settings = videoTrack.getSettings();
-                        if (settings.deviceId) {
-                            setActiveDeviceId(settings.deviceId);
-                        }
-                    }
+                const videoTrack = newStream.getVideoTracks()[0];
+                const trackSettings = videoTrack?.getSettings();
+                if (trackSettings?.deviceId) {
+                    currentDeviceIdRef.current = trackSettings.deviceId;
                 }
 
+                const deviceList = await navigator.mediaDevices.enumerateDevices();
+                const videoInputs = deviceList.filter(d => d.kind === 'videoinput');
+                if (mounted) {
+                    setDevices(videoInputs);
+                }
             } catch (err) {
                 console.error("Error accessing camera:", err);
                 if (mounted) {
@@ -107,30 +102,14 @@ export const CameraModal: React.FC<CameraModalProps> = ({ onCapture, onClose }) 
 
         return () => {
             mounted = false;
-            // Cleanup function for when component unmounts or activeDeviceId changes
-            // We don't stop the stream here immediately if we are just switching IDs to prevent black flash, 
-            // but the startCamera logic handles stopping the *old* stream reference it has access to via closure/state if needed,
-            // or we rely on the fact that creating a new stream releases the camera lock mostly.
-            // However, strictly cleaning up 'stream' from state is safer:
             if (currentStream) {
                 currentStream.getTracks().forEach((track: MediaStreamTrack) => track.stop());
             }
-        };
-        // eslint-disable-next-line react-hooks/exhaustive-deps
-    }, [activeDeviceId]); 
-    // Dependency on activeDeviceId ensures we restart camera when user switches device.
-    // We purposely don't add 'stream' to deps to avoid loops, cleanup handles previous stream via variable capture if possible, 
-    // but better relies on React's cleanup cycle.
-
-    // Cleanup on unmount (separate effect to ensure we kill the last stream)
-    useEffect(() => {
-        return () => {
-            if (streamRef.current) {
-                streamRef.current.getTracks().forEach(track => track.stop());
+            if (streamRef.current === currentStream) {
+                streamRef.current = null;
             }
         };
-    }, []);
-
+    }, [requestedDeviceId]);
 
     const handleCapture = useCallback(() => {
         if (!videoRef.current || !canvasRef.current) return;
@@ -171,11 +150,12 @@ export const CameraModal: React.FC<CameraModalProps> = ({ onCapture, onClose }) 
 
     const switchCamera = () => {
         if (devices.length < 2) return;
-        
-        const currentIndex = devices.findIndex(d => d.deviceId === activeDeviceId);
-        // If not found, default to 0, else next one
+
+        const currentIndex = devices.findIndex(d => d.deviceId === currentDeviceIdRef.current);
         const nextIndex = (currentIndex + 1) % devices.length;
-        setActiveDeviceId(devices[nextIndex].deviceId);
+        const nextDeviceId = devices[nextIndex].deviceId;
+        currentDeviceIdRef.current = nextDeviceId;
+        setRequestedDeviceId(nextDeviceId);
     };
 
     return (

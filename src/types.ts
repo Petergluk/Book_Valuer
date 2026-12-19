@@ -49,3 +49,20 @@ export interface HistoryEntry {
   images: string[];
   timestamp: number;
 }
+
+export type UploadMode = 'single' | 'batch';
+
+export type BatchItemStatus = 'pending' | 'processing' | 'done' | 'error';
+
+export interface BatchItem {
+  id: string;
+  file: File;
+  previewUrl: string | null;
+  condition: string;
+  comment: string;
+  status: BatchItemStatus;
+  result?: BookAnalysisResult;
+  error?: string;
+  historyId?: string;
+}
+

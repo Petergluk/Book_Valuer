@@ -7,6 +7,7 @@ import { ShareIcon } from './icons/ShareIcon';
 interface ResultCardProps {
   result: BookAnalysisResult;
   onReset: () => void;
+  onBackToBatch?: () => void;
 }
 
 const copyToClipboard = (text: string) => {
@@ -73,10 +74,9 @@ const BookDetailsSection: React.FC<{ details: BookAnalysisResult['bookDetails'] 
   const detailItems = [
     { label: 'Издательство', value: details.publisher },
     { label: 'Год издания', value: details.year },
+    { label: 'Тираж', value: details.circulation || 'не указано' },
     { label: 'Жанр', value: details.genre },
-    { label: 'Тираж', value: details.circulation },
     { label: 'Страниц', value: details.pageCount },
-    { label: 'Формат', value: details.format },
     { label: 'ISBN', value: details.isbn },
   ];
 
@@ -95,7 +95,7 @@ const BookDetailsSection: React.FC<{ details: BookAnalysisResult['bookDetails'] 
   );
 };
 
-export const ResultCard: React.FC<ResultCardProps> = ({ result, onReset }) => {
+export const ResultCard: React.FC<ResultCardProps> = ({ result, onReset, onBackToBatch }) => {
   const { bookDetails, priceAnalysis, adContent } = result;
   const [shareFeedback, setShareFeedback] = useState<string>('');
   const fullAdText = buildAdText(result);
@@ -169,12 +169,21 @@ export const ResultCard: React.FC<ResultCardProps> = ({ result, onReset }) => {
 
       <div className="pt-6 border-t border-slate-200 dark:border-slate-700 text-center">
         <div className="flex flex-col sm:flex-row items-center justify-center gap-4">
-          <button
-            onClick={onReset}
-            className="w-full sm:w-auto px-6 py-3 bg-indigo-600 text-white font-semibold rounded-lg shadow-md hover:bg-indigo-700 focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-indigo-500 transition-all"
-          >
-            Оценить другую книгу
-          </button>
+          {onBackToBatch ? (
+            <button
+              onClick={onBackToBatch}
+              className="w-full sm:w-auto px-6 py-3 bg-indigo-600 text-white font-semibold rounded-lg shadow-md hover:bg-indigo-700 focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-indigo-500 transition-all"
+            >
+              ← К очереди
+            </button>
+          ) : (
+            <button
+              onClick={onReset}
+              className="w-full sm:w-auto px-6 py-3 bg-indigo-600 text-white font-semibold rounded-lg shadow-md hover:bg-indigo-700 focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-indigo-500 transition-all"
+            >
+              Оценить другую книгу
+            </button>
+          )}
           <button
             onClick={handleShare}
             className="w-full sm:w-auto px-6 py-3 bg-slate-200 text-slate-700 dark:bg-slate-700 dark:text-slate-200 font-semibold rounded-lg shadow-md hover:bg-slate-300 dark:hover:bg-slate-600 focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-slate-500 transition-all flex items-center justify-center gap-2"
