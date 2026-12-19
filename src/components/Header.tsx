@@ -14,9 +14,9 @@ export const Header: React.FC<HeaderProps> = ({ onHomeClick, onSettingsClick, on
     <header className="w-full bg-white dark:bg-slate-900 shadow-md sticky top-0 z-10">
       <div className="container mx-auto px-4 py-4 flex items-center justify-between gap-3">
         <button onClick={onHomeClick} className="flex items-center gap-3 text-left focus:outline-none hover:opacity-80 transition-opacity">
-            <BookIcon className="w-8 h-8 text-indigo-500" />
-            <h1 className="text-xl sm:text-2xl font-bold text-slate-800 dark:text-white">
-              Оценщик книг для <span className="text-indigo-500">Авито</span>
+            <BookIcon className="w-8 h-8 text-orange-500" />
+            <h1 className="text-xl sm:text-2xl font-bold tracking-tight text-slate-800 dark:text-white">
+              Book<span className="text-orange-500">Valuer</span>
             </h1>
         </button>
         <div className="flex items-center gap-1 sm:gap-2">

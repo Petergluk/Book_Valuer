@@ -3,7 +3,12 @@ import { Header } from './components/Header';
 import { ImageUploader } from './components/ImageUploader';
 import { LoadingIndicator } from './components/LoadingIndicator';
 import { ResultCard } from './components/ResultCard';
-import { analyzeBookImage, DEFAULT_PROMPT_TEMPLATE } from './services/geminiService';
+import {
+  analyzeBookImage,
+  DEFAULT_MODEL,
+  DEFAULT_PROMPT_TEMPLATE,
+  normalizeModel,
+} from './services/geminiService';
 import { AppStatus, BookAnalysisResult, AppSettings, HistoryEntry } from './types';
 import useLocalStorage from './hooks/useLocalStorage';
 import { SettingsScreen } from './components/SettingsScreen';
@@ -12,18 +17,78 @@ import { Footer } from './components/Footer';
 
 const defaultSettings: AppSettings = {
   theme: 'dark',
-  model: 'gemini-3.7-flash',
+  model: DEFAULT_MODEL,
   prompt: DEFAULT_PROMPT_TEMPLATE,
 };
 
 type ViewState = 'main' | 'history' | 'settings';
 
+const createHistoryThumbnail = (file: File): Promise<string> => {
+  return new Promise((resolve) => {
+    const reader = new FileReader();
+    reader.onload = (e) => {
+      const img = new Image();
+      img.onload = () => {
+        const canvas = document.createElement('canvas');
+        const ctx = canvas.getContext('2d');
+        const maxSize = 100;
+        let width = img.width;
+        let height = img.height;
+        if (width > height) {
+          if (width > maxSize) {
+            height *= maxSize / width;
+            width = maxSize;
+          }
+        } else {
+          if (height > maxSize) {
+            width *= maxSize / height;
+            height = maxSize;
+          }
+        }
+        canvas.width = Math.round(width);
+        canvas.height = Math.round(height);
+        ctx?.drawImage(img, 0, 0, canvas.width, canvas.height);
+        try {
+          resolve(canvas.toDataURL('image/jpeg', 0.5));
+        } catch {
+          resolve('');
+        }
+      };
+      img.onerror = () => resolve('');
+      img.src = (e.target?.result as string) || '';
+    };
+    reader.onerror = () => resolve('');
+    reader.readAsDataURL(file);
+  });
+};
+
 const App: React.FC = () => {
-  const [settings, setSettings] = useLocalStorage<AppSettings>('bookValuerSettings', defaultSettings);
-  const [history, setHistory] = useLocalStorage<HistoryEntry[]>('bookValuerHistory', []);
+  const [storageWarning, setStorageWarning] = useState<string | null>(null);
+  const handleStorageError = useCallback((message: string) => {
+    setStorageWarning(message);
+  }, []);
+
+  const [settings, setSettings] = useLocalStorage<AppSettings>(
+    'bookValuerSettings',
+    defaultSettings,
+    handleStorageError
+  );
+  const [history, setHistory] = useLocalStorage<HistoryEntry[]>(
+    'bookValuerHistory',
+    [],
+    handleStorageError
+  );
   const [status, setStatus] = useState<AppStatus>(AppStatus.Idle);
   const [currentResult, setCurrentResult] = useState<BookAnalysisResult | null>(null);
   const [error, setError] = useState<string | null>(null);
+
+  // Migrate any outdated model saved in localStorage to a currently supported model
+  useEffect(() => {
+    const normalized = normalizeModel(settings.model);
+    if (settings.model !== normalized) {
+      setSettings((prev) => ({ ...prev, model: normalized }));
+    }
+  }, [settings.model, setSettings]);
 
   // --- Routing Logic ---
 
@@ -45,10 +110,9 @@ const App: React.FC = () => {
 
   const navigateTo = (newView: ViewState) => {
     if (newView === 'main') {
-        // Clear hash to go to main view
-        window.location.hash = '';
+      window.location.hash = '';
     } else {
-        window.location.hash = newView;
+      window.location.hash = newView;
     }
   };
 
@@ -64,67 +128,38 @@ const App: React.FC = () => {
 
   // --- Actions ---
 
-  const handleImageAnalysis = useCallback(async (files: File[], condition: string, comment: string) => {
-    setStatus(AppStatus.Analyzing);
-    setCurrentResult(null);
-    setError(null);
-    
-    // Ensure we are on the main view
-    if (view !== 'main') navigateTo('main');
+  const handleImageAnalysis = useCallback(
+    async (files: File[], condition: string, comment: string) => {
+      setStatus(AppStatus.Analyzing);
+      setCurrentResult(null);
+      setError(null);
 
-    try {
-      // Create a tiny thumbnail for history
-      let thumbnailBase64 = '';
-      if (files.length > 0) {
-        thumbnailBase64 = await new Promise<string>((resolve) => {
-          const reader = new FileReader();
-          reader.onload = (e) => {
-            const img = new Image();
-            img.onload = () => {
-              const canvas = document.createElement('canvas');
-              const ctx = canvas.getContext('2d');
-              const maxSize = 100;
-              let width = img.width;
-              let height = img.height;
-              if (width > height) {
-                if (width > maxSize) {
-                  height *= maxSize / width;
-                  width = maxSize;
-                }
-              } else {
-                if (height > maxSize) {
-                  width *= maxSize / height;
-                  height = maxSize;
-                }
-              }
-              canvas.width = width;
-              canvas.height = height;
-              ctx?.drawImage(img, 0, 0, width, height);
-              resolve(canvas.toDataURL('image/jpeg', 0.5));
-            };
-            img.src = e.target?.result as string;
-          };
-          reader.readAsDataURL(files[0]);
-        });
+      if (view !== 'main') navigateTo('main');
+
+      try {
+        const [thumbnailBase64, result] = await Promise.all([
+          files.length > 0 ? createHistoryThumbnail(files[0]) : Promise.resolve(''),
+          analyzeBookImage(files, condition, comment, settings.model, settings.prompt),
+        ]);
+
+        const newHistoryEntry: HistoryEntry = {
+          id: new Date().toISOString(),
+          result,
+          images: thumbnailBase64 ? [thumbnailBase64] : [],
+          timestamp: Date.now(),
+        };
+        setHistory((prevHistory) => [newHistoryEntry, ...prevHistory].slice(0, 50));
+
+        setCurrentResult(result);
+        setStatus(AppStatus.Success);
+      } catch (err: unknown) {
+        const message = err instanceof Error ? err.message : 'Произошла неизвестная ошибка.';
+        setError(message);
+        setStatus(AppStatus.Error);
       }
-
-      const result = await analyzeBookImage(files, condition, comment, settings.model, settings.prompt);
-
-      const newHistoryEntry: HistoryEntry = {
-        id: new Date().toISOString(),
-        result,
-        images: thumbnailBase64 ? [thumbnailBase64] : [], 
-        timestamp: Date.now(),
-      };
-      setHistory(prevHistory => [newHistoryEntry, ...prevHistory].slice(0, 50));
-      
-      setCurrentResult(result);
-      setStatus(AppStatus.Success);
-    } catch (err: any) {
-      setError(err.message || 'Произошла неизвестная ошибка.');
-      setStatus(AppStatus.Error);
-    }
-  }, [settings, setHistory, view]);
+    },
+    [settings.model, settings.prompt, setHistory, view]
+  );
 
   const handleReset = useCallback(() => {
     setStatus(AppStatus.Idle);
@@ -167,24 +202,40 @@ const App: React.FC = () => {
 
   return (
     <div className="min-h-screen flex flex-col font-sans bg-slate-50 text-slate-800 dark:bg-slate-950 dark:text-slate-200 transition-colors duration-200">
-      <Header onHomeClick={() => navigateTo('main')} onSettingsClick={() => navigateTo('settings')} onHistoryClick={() => navigateTo('history')} />
+      <Header
+        onHomeClick={() => navigateTo('main')}
+        onSettingsClick={() => navigateTo('settings')}
+        onHistoryClick={() => navigateTo('history')}
+      />
+      {storageWarning && (
+        <div className="bg-amber-50 dark:bg-amber-900/40 border-b border-amber-200 dark:border-amber-800 px-4 py-2 text-sm text-amber-800 dark:text-amber-200 flex items-center justify-center gap-3">
+          <span>{storageWarning}</span>
+          <button
+            onClick={() => setStorageWarning(null)}
+            aria-label="Скрыть предупреждение"
+            className="font-bold hover:opacity-75"
+          >
+            &times;
+          </button>
+        </div>
+      )}
       <main className="flex-grow container mx-auto px-4 py-8 sm:py-12 flex items-center justify-center">
         {renderMainView()}
       </main>
       <Footer onHistoryClick={() => navigateTo('history')} onSettingsClick={() => navigateTo('settings')} />
 
       {view === 'settings' && (
-        <SettingsScreen 
-          settings={settings} 
-          onSave={setSettings} 
-          onBack={() => navigateTo('main')} 
+        <SettingsScreen
+          settings={settings}
+          onSave={setSettings}
+          onBack={() => navigateTo('main')}
         />
       )}
       {view === 'history' && (
-        <HistoryScreen 
-          history={history} 
-          onViewItem={viewHistoryItem} 
-          onBack={() => navigateTo('main')} 
+        <HistoryScreen
+          history={history}
+          onViewItem={viewHistoryItem}
+          onBack={() => navigateTo('main')}
         />
       )}
     </div>
