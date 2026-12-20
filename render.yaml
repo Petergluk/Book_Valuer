@@ -1,14 +1,12 @@
 services:
   - type: web
     name: book-v
-    env: node
+    env: static
     buildCommand: npm install && npm run build
-    startCommand: npm start
+    staticPublishPath: ./dist
     envVars:
       - key: NODE_VERSION
         value: 20
-      - key: NODE_ENV
-        value: production
-      - key: GEMINI_API_KEY
+      - key: VITE_API_KEY
         sync: false
         # Добавьте API ключ Gemini в панели Render (Environment)

@@ -105,6 +105,7 @@ const App: React.FC = () => {
   });
   const isProcessingRef = useRef(false);
   const stopRequestedRef = useRef(false);
+  const singleRequestIdRef = useRef(0);
 
   useEffect(() => {
     batchItemsRef.current = batchItems;
@@ -162,6 +163,7 @@ const App: React.FC = () => {
 
   const handleImageAnalysis = useCallback(
     async (files: File[], condition: string, comment: string) => {
+      const requestId = ++singleRequestIdRef.current;
       setViewingFromBatch(false);
       setStatus(AppStatus.Analyzing);
       setCurrentResult(null);
@@ -183,9 +185,11 @@ const App: React.FC = () => {
         };
         setHistory((prevHistory) => [newHistoryEntry, ...prevHistory].slice(0, 50));
 
+        if (singleRequestIdRef.current !== requestId) return;
         setCurrentResult(result);
         setStatus(AppStatus.Success);
       } catch (err: unknown) {
+        if (singleRequestIdRef.current !== requestId) return;
         const message = err instanceof Error ? err.message : 'Произошла неизвестная ошибка.';
         setError(message);
         setStatus(AppStatus.Error);
@@ -389,7 +393,22 @@ const App: React.FC = () => {
     setStatus(AppStatus.Idle);
   }, []);
 
+  const handleHomeClick = useCallback(() => {
+    singleRequestIdRef.current += 1;
+    navigateTo('main');
+    setViewingFromBatch(false);
+    setCurrentResult(null);
+    setError(null);
+    setStatus(AppStatus.Idle);
+
+    // If no batch is actively running, clear finished/errored queue items to return to the fresh upload screen
+    if (!isProcessingRef.current && batchItemsRef.current.length > 0) {
+      updateBatchItems(() => []);
+    }
+  }, [updateBatchItems]);
+
   const handleReset = useCallback(() => {
+    singleRequestIdRef.current += 1;
     setViewingFromBatch(false);
     setStatus(AppStatus.Idle);
     setCurrentResult(null);
@@ -466,7 +485,7 @@ const App: React.FC = () => {
   return (
     <div className="min-h-screen flex flex-col font-sans bg-slate-50 text-slate-800 dark:bg-slate-950 dark:text-slate-200 transition-colors duration-200">
       <Header
-        onHomeClick={() => navigateTo('main')}
+        onHomeClick={handleHomeClick}
         onSettingsClick={() => navigateTo('settings')}
         onHistoryClick={() => navigateTo('history')}
       />

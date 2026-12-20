@@ -1,3 +1,4 @@
+import { GoogleGenAI } from '@google/genai';
 import { BookAnalysisResult } from '../types';
 
 export const AVAILABLE_MODELS = [
@@ -24,7 +25,132 @@ export const normalizeModel = (model?: string): SupportedModelId => {
   return DEFAULT_MODEL;
 };
 
+const getApiKey = (): string => {
+  const viteKey = import.meta.env.VITE_API_KEY;
+  const injectedKey = typeof process !== 'undefined' ? process.env.GEMINI_API_KEY : '';
+  return (viteKey || injectedKey || '').trim();
+};
+
 const MAX_UPLOAD_DIMENSION = 1500; // Optimized for speed/quality balance
+
+const SYSTEM_INSTRUCTION = `Ты — эксперт по оценке и продаже подержанных книг.
+Твоя цель — помочь пользователю точно определить издание, оценить разумную рыночную цену и составить привлекательное, информативное объявление о продаже.
+Ты должен анализировать фотографии, извлекать метаданные и генерировать продающий текст.
+
+ПРАВИЛА:
+1. Ответ должен быть СТРОГО в формате JSON по заданной схеме.
+2. Не используй Markdown-обёртку (без \`\`\`json).
+3. Будь объективен, но пиши живо и по делу.
+4. Если не уверен в годе, тираже или издательстве — не выдумывай, пиши "не указано".
+5. Всегда указывай тираж, если он виден на фотографии с выходными данными.`;
+
+export const DEFAULT_PROMPT_TEMPLATE = `Проанализируй эти фотографии книги.
+Состояние книги: "{{condition}}".
+
+Заполни следующую JSON структуру:
+
+1. bookDetails:
+   - Извлеки: Название, Автор, Год, Издательство, ISBN (если есть), Жанр, Тираж, Стр., Формат.
+
+2. priceAnalysis:
+   - min_price/max_price: Оцени примерный диапазон цен на вторичном рынке (в рублях) для такого издания и состояния.
+   - suggestedPrice: Рекомендуемая цена продажи (чтобы продать за 2-3 недели).
+   - findbookUrl: Ссылка поиска (https://www.findbook.ru/search/d1?title=Название&authors=Фамилия).
+
+3. adContent:
+   - title: Заголовок объявления (до 50 символов). Формат: "Название, Автор".
+   - description: Текст объявления.
+     - Начни с эмоционального крючка (почему эту книгу стоит купить).
+     - Затем описание сюжета/содержания (кратко).
+     - В чем ценность и уникальность этой книги?
+     - Затем состояние и характеристики, ОБЯЗАТЕЛЬНО укажи тираж (если есть).
+     - Не пиши шаблонные фразы вроде "Продам книгу".`;
+
+const responseSchema = {
+  type: 'object',
+  properties: {
+    bookDetails: {
+      type: 'object',
+      properties: {
+        title: { type: 'string' },
+        author: { type: 'string' },
+        year: { type: 'string' },
+        publisher: { type: 'string' },
+        isbn: { type: ['string', 'null'] },
+        genre: { type: ['string', 'null'] },
+        circulation: { type: ['string', 'null'] },
+        pageCount: { type: ['integer', 'null'] },
+        format: { type: ['string', 'null'] },
+      },
+      required: ['title', 'author', 'year', 'publisher'],
+    },
+    priceAnalysis: {
+      type: 'object',
+      properties: {
+        suggestedPrice: { type: 'integer' },
+        min_price: { type: 'integer' },
+        max_price: { type: 'integer' },
+        findbookUrl: { type: 'string' },
+      },
+      required: ['suggestedPrice', 'min_price', 'max_price', 'findbookUrl'],
+    },
+    adContent: {
+      type: 'object',
+      properties: {
+        title: { type: 'string' },
+        description: { type: 'string' },
+      },
+      required: ['title', 'description'],
+    },
+  },
+  required: ['bookDetails', 'priceAnalysis', 'adContent'],
+};
+
+const sanitizeFindbookUrl = (rawUrl: string | undefined, title: string, author: string): string => {
+  if (typeof rawUrl === 'string') {
+    try {
+      const parsed = new URL(rawUrl);
+      if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
+        return parsed.toString();
+      }
+    } catch {
+      // Fall through to generated search URL
+    }
+  }
+  const params = new URLSearchParams({
+    title: title || '',
+    authors: author || '',
+  });
+  return `https://www.findbook.ru/search/d1?${params.toString()}`;
+};
+
+const extractErrorInfo = (err: unknown): { status?: number; message: string } => {
+  if (err && typeof err === 'object') {
+    const anyErr = err as { status?: number; statusCode?: number; code?: number; message?: string };
+    return {
+      status:
+        anyErr.status ??
+        anyErr.statusCode ??
+        (typeof anyErr.code === 'number' ? anyErr.code : undefined),
+      message: typeof anyErr.message === 'string' ? anyErr.message : String(err),
+    };
+  }
+  return { message: String(err) };
+};
+
+const isNonRetryableError = (status?: number, message = ''): boolean => {
+  if (status === 400 || status === 401 || status === 403) return true;
+  const upper = message.toUpperCase();
+  return (
+    upper.includes('API_KEY_INVALID') ||
+    upper.includes('API KEY NOT VALID') ||
+    upper.includes('API KEY IS MISSING') ||
+    upper.includes('PERMISSION_DENIED') ||
+    upper.includes('INVALID_ARGUMENT')
+  );
+};
+
+const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
 /**
  * Resizes an image if it's too large, maintaining aspect ratio.
@@ -82,7 +208,7 @@ const resizeImageForUpload = (file: File): Promise<File> => {
   });
 };
 
-async function fileToImagePart(file: File): Promise<{ mimeType: string; data: string }> {
+async function fileToImageBlock(file: File): Promise<{ type: 'image'; mime_type: string; data: string }> {
   const base64EncodedData = await new Promise<string>((resolve, reject) => {
     const reader = new FileReader();
     reader.onloadend = () => {
@@ -97,32 +223,11 @@ async function fileToImagePart(file: File): Promise<{ mimeType: string; data: st
   });
 
   return {
-    mimeType: file.type || 'image/jpeg',
+    type: 'image',
+    mime_type: file.type || 'image/jpeg',
     data: base64EncodedData,
   };
 }
-
-export const DEFAULT_PROMPT_TEMPLATE = `Проанализируй эти фотографии книги.
-Состояние книги: "{{condition}}".
-
-Заполни следующую JSON структуру:
-
-1. bookDetails:
-   - Извлеки: Название, Автор, Год, Издательство, ISBN (если есть), Жанр, Тираж, Стр., Формат.
-
-2. priceAnalysis:
-   - min_price/max_price: Оцени примерный диапазон цен на вторичном рынке (в рублях) для такого издания и состояния.
-   - suggestedPrice: Рекомендуемая цена продажи (чтобы продать за 2-3 недели).
-   - findbookUrl: Ссылка поиска (https://www.findbook.ru/search/d1?title=Название&authors=Фамилия).
-
-3. adContent:
-   - title: Заголовок объявления (до 50 символов). Формат: "Название, Автор".
-   - description: Текст объявления.
-     - Начни с эмоционального крючка (почему эту книгу стоит купить).
-     - Затем описание сюжета/содержания (кратко).
-     - В чем ценность и уникальность этой книги?
-     - Затем состояние и характеристики, ОБЯЗАТЕЛЬНО укажи тираж (если есть).
-     - Не пиши шаблонные фразы вроде "Продам книгу".`;
 
 export const analyzeBookImage = async (
   files: File[],
@@ -131,46 +236,107 @@ export const analyzeBookImage = async (
   modelName: string,
   promptTemplate: string
 ): Promise<BookAnalysisResult> => {
+  const apiKey = getApiKey();
+  if (!apiKey) {
+    throw new Error(
+      'Не найден API-ключ Gemini. Проверьте переменную VITE_API_KEY (или GEMINI_API_KEY) в настройках хостинга и пересоберите сайт.'
+    );
+  }
+
+  const ai = new GoogleGenAI({ apiKey });
+
+  let userPrompt = promptTemplate.replace('{{condition}}', condition);
+  if (comment && comment.trim() !== '') {
+    userPrompt += `\n\nОбрати внимание на комментарий пользователя: "${comment.trim()}"`;
+  }
+
   const optimizedFiles = await Promise.all(files.map(resizeImageForUpload));
-  const imageParts = await Promise.all(optimizedFiles.map(fileToImagePart));
+  const imageBlocks = await Promise.all(optimizedFiles.map(fileToImageBlock));
 
-  const response = await fetch('./api/analyze', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      imageParts,
-      condition,
-      comment,
-      modelName: normalizeModel(modelName),
-      promptTemplate,
-    }),
-  });
+  const selectedModel = normalizeModel(modelName);
+  const modelsToTry = [
+    selectedModel,
+    ...AVAILABLE_MODELS.map((m) => m.id).filter((id) => id !== selectedModel),
+  ];
 
-  let payload: unknown = null;
-  try {
-    payload = await response.json();
-  } catch {
-    // Non-JSON response (e.g. HTML 404 on static-only host)
-  }
+  let lastStatus: number | undefined;
+  let lastMessage = '';
 
-  if (!response.ok) {
-    const serverError =
-      payload && typeof payload === 'object' && 'error' in payload && typeof (payload as { error: unknown }).error === 'string'
-        ? (payload as { error: string }).error
-        : null;
-    if (serverError) {
-      throw new Error(serverError);
+  for (let i = 0; i < modelsToTry.length; i++) {
+    const currentModel = modelsToTry[i];
+    try {
+      const interaction = await ai.interactions.create({
+        model: currentModel,
+        input: [
+          ...imageBlocks,
+          {
+            type: 'text',
+            text: userPrompt,
+          },
+        ],
+        system_instruction: SYSTEM_INSTRUCTION,
+        response_format: {
+          type: 'text',
+          mime_type: 'application/json',
+          schema: responseSchema,
+        },
+        store: false,
+      });
+
+      const jsonText = interaction.output_text?.trim();
+      if (!jsonText) {
+        throw new Error('Пустой ответ от модели.');
+      }
+
+      const cleanedJsonText = jsonText.replace(/^```json\s*|^\s*```|```\s*$/g, '');
+      const parsed = JSON.parse(cleanedJsonText) as Partial<BookAnalysisResult>;
+
+      if (!parsed?.bookDetails || !parsed?.priceAnalysis || !parsed?.adContent) {
+        throw new Error('Неполный ответ от модели.');
+      }
+
+      parsed.priceAnalysis.findbookUrl = sanitizeFindbookUrl(
+        parsed.priceAnalysis.findbookUrl,
+        parsed.bookDetails.title,
+        parsed.bookDetails.author
+      );
+
+      return parsed as BookAnalysisResult;
+    } catch (err) {
+      const { status, message } = extractErrorInfo(err);
+      lastStatus = status;
+      lastMessage = message;
+      console.warn(`Ошибка при вызове модели ${currentModel}:`, status ?? '', message);
+
+      if (isNonRetryableError(status, message)) {
+        break;
+      }
+
+      if (i < modelsToTry.length - 1) {
+        await sleep(600 * (i + 1));
+      }
     }
-    if (response.status === 404) {
-      throw new Error('Серверный маршрут /api/analyze недоступен. Убедитесь, что приложение запущено через Node-сервер.');
-    }
-    throw new Error(`Ошибка сервера (${response.status}). Попробуйте ещё раз.`);
   }
 
-  const result = payload as Partial<BookAnalysisResult> | null;
-  if (!result?.bookDetails || !result?.priceAnalysis || !result?.adContent) {
-    throw new Error('Получен неполный ответ от сервера.');
+  if (lastStatus === 429 || lastMessage.includes('429') || lastMessage.includes('RESOURCE_EXHAUSTED')) {
+    throw new Error(
+      'Слишком много запросов или исчерпан лимит бесплатного тарифа. Подождите немного и попробуйте снова.'
+    );
   }
 
-  return result as BookAnalysisResult;
+  if (
+    lastStatus === 401 ||
+    lastStatus === 403 ||
+    lastMessage.toUpperCase().includes('API_KEY_INVALID') ||
+    lastMessage.toUpperCase().includes('API KEY NOT VALID') ||
+    lastMessage.toUpperCase().includes('PERMISSION_DENIED')
+  ) {
+    throw new Error('Ошибка авторизации API. Проверьте ключ Gemini в настройках хостинга.');
+  }
+
+  throw new Error(
+    lastMessage
+      ? `Произошла ошибка при анализе изображения: ${lastMessage}`
+      : 'Произошла ошибка при анализе изображения.'
+  );
 };
