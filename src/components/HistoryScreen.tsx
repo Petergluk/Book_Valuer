@@ -26,26 +26,32 @@ export const HistoryScreen: React.FC<HistoryScreenProps> = ({ history, onViewIte
       if (item.result.priceAnalysis.findbookUrl) {
           mdContent += `**FindBook:** ${item.result.priceAnalysis.findbookUrl}\n`;
       }
-      mdContent += `\n### Текст объявления\n${item.result.adContent.title}\n\n${item.result.adContent.description}\n\n`;
-      mdContent += `**Выходные данные:**\n`;
-      mdContent += `**Автор:** ${item.result.bookDetails.author}\n`;
-      mdContent += `**Год:** ${item.result.bookDetails.year}\n`;
-      mdContent += `**Издательство:** ${item.result.bookDetails.publisher}\n`;
+      const cleanDescription = item.result.adContent.description.replace(/\\n/g, '\n').trim();
+      const detailsLines = [
+        `Автор: ${item.result.bookDetails.author}`,
+        `Год: ${item.result.bookDetails.year}`,
+        `Издательство: ${item.result.bookDetails.publisher}`,
+      ];
       if (item.result.bookDetails.circulation) {
-          mdContent += `**Тираж:** ${item.result.bookDetails.circulation}\n`;
+        detailsLines.push(`Тираж: ${item.result.bookDetails.circulation}`);
       }
-      mdContent += `\n---\n\n`;
+      const copyBlock = `${cleanDescription}\n\n${detailsLines.join('\n')}`;
+      const fence = copyBlock.includes('```') ? '````' : '```';
+
+      mdContent += `\n### Текст объявления\n${item.result.adContent.title}\n\n${fence}\n${copyBlock}\n${fence}\n\n`;
+      mdContent += `---\n\n`;
     });
 
-    const blob = new Blob([mdContent], { type: 'text/markdown;charset=utf-8' });
+    // application/octet-stream prevents iOS Safari from rewriting .md to .md.markdown
+    const blob = new Blob([mdContent], { type: 'application/octet-stream' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = `avito-book-valuer-history-${new Date().toISOString().split('T')[0]}.md`;
+    a.download = `book-valuer-history-${new Date().toISOString().split('T')[0]}.md`;
     document.body.appendChild(a);
     a.click();
     document.body.removeChild(a);
-    URL.revokeObjectURL(url);
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
   };
 
   return (
