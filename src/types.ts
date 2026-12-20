@@ -17,11 +17,17 @@ export interface BookDetails {
   format?: string;
 }
 
+export interface PriceSource {
+  url: string;
+  title?: string;
+}
+
 export interface PriceAnalysis {
   suggestedPrice: number;
   min_price: number;
   max_price: number;
   findbookUrl: string;
+  sources?: PriceSource[];
 }
 
 export interface AdContent {
@@ -41,6 +47,7 @@ export interface AppSettings {
   theme: Theme;
   model: string;
   prompt: string;
+  useWebSearch?: boolean;
 }
 
 export interface HistoryEntry {

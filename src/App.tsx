@@ -27,6 +27,7 @@ const defaultSettings: AppSettings = {
   theme: 'dark',
   model: DEFAULT_MODEL,
   prompt: DEFAULT_PROMPT_TEMPLATE,
+  useWebSearch: false,
 };
 
 type ViewState = 'main' | 'history' | 'settings';
@@ -174,7 +175,14 @@ const App: React.FC = () => {
       try {
         const [thumbnailBase64, result] = await Promise.all([
           files.length > 0 ? createThumbnail(files[0], 100, 0.5) : Promise.resolve(''),
-          analyzeBookImage(files, condition, comment, settings.model, settings.prompt),
+          analyzeBookImage(
+            files,
+            condition,
+            comment,
+            settings.model,
+            settings.prompt,
+            Boolean(settings.useWebSearch)
+          ),
         ]);
 
         const newHistoryEntry: HistoryEntry = {
@@ -195,7 +203,7 @@ const App: React.FC = () => {
         setStatus(AppStatus.Error);
       }
     },
-    [settings.model, settings.prompt, setHistory, view]
+    [settings.model, settings.prompt, settings.useWebSearch, setHistory, view]
   );
 
   // --- Sequential Batch Queue ---
@@ -231,7 +239,8 @@ const App: React.FC = () => {
               nextItem.condition,
               nextItem.comment,
               settingsRef.current.model,
-              settingsRef.current.prompt
+              settingsRef.current.prompt,
+              Boolean(settingsRef.current.useWebSearch)
             ),
           ]);
 

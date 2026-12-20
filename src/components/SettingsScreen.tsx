@@ -12,12 +12,14 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({ settings, onSave
   const [currentSettings, setCurrentSettings] = useState<AppSettings>(() => ({
     ...settings,
     model: normalizeModel(settings.model),
+    useWebSearch: Boolean(settings.useWebSearch),
   }));
 
   useEffect(() => {
     setCurrentSettings({
       ...settings,
       model: normalizeModel(settings.model),
+      useWebSearch: Boolean(settings.useWebSearch),
     });
   }, [settings]);
 
@@ -25,6 +27,7 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({ settings, onSave
     onSave({
       ...currentSettings,
       model: normalizeModel(currentSettings.model),
+      useWebSearch: Boolean(currentSettings.useWebSearch),
     });
     onBack();
   };
@@ -94,6 +97,41 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({ settings, onSave
             <p className="text-xs text-slate-500 dark:text-slate-400">
               При временной ошибке или перегрузке запрос автоматически переключится на резервную модель.
             </p>
+          </div>
+
+          <div className="flex items-start justify-between gap-4 p-4 rounded-lg bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700">
+            <div className="space-y-1">
+              <label
+                htmlFor="web-search-toggle"
+                className="block text-sm font-medium text-slate-800 dark:text-slate-200 cursor-pointer"
+              >
+                Искать реальные цены в интернете
+              </label>
+              <p className="text-xs text-slate-500 dark:text-slate-400">
+                Модель проверит объявления через Google Поиск (Alib.ru, LibeX, Avito, Meshok, FindBook). Если выключить — оценка идёт быстрее, особенно в пакетном режиме, и экономится лимит бесплатного тарифа.
+              </p>
+            </div>
+            <button
+              id="web-search-toggle"
+              type="button"
+              role="switch"
+              aria-checked={Boolean(currentSettings.useWebSearch)}
+              onClick={() =>
+                setCurrentSettings((prev) => ({
+                  ...prev,
+                  useWebSearch: !prev.useWebSearch,
+                }))
+              }
+              className={`relative inline-flex h-6 w-11 shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200 focus:outline-none focus:ring-2 focus:ring-indigo-500 focus:ring-offset-2 dark:focus:ring-offset-slate-900 ${
+                currentSettings.useWebSearch ? 'bg-indigo-600' : 'bg-slate-300 dark:bg-slate-600'
+              }`}
+            >
+              <span
+                className={`pointer-events-none inline-block h-5 w-5 transform rounded-full bg-white shadow transition duration-200 ${
+                  currentSettings.useWebSearch ? 'translate-x-5' : 'translate-x-0'
+                }`}
+              />
+            </button>
           </div>
 
           <div className="space-y-2">

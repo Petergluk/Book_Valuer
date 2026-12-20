@@ -1,5 +1,5 @@
 import { GoogleGenAI } from '@google/genai';
-import { BookAnalysisResult } from '../types';
+import { BookAnalysisResult, PriceSource } from '../types';
 
 export const AVAILABLE_MODELS = [
   {
@@ -124,6 +124,63 @@ const sanitizeFindbookUrl = (rawUrl: string | undefined, title: string, author: 
   return `https://www.findbook.ru/search/d1?${params.toString()}`;
 };
 
+const extractPriceSources = (steps: unknown): PriceSource[] => {
+  if (!Array.isArray(steps)) return [];
+  const seen = new Set<string>();
+  const sources: PriceSource[] = [];
+
+  for (const step of steps) {
+    if (!step || typeof step !== 'object') continue;
+    const typedStep = step as { type?: string; content?: unknown[] };
+    if (typedStep.type !== 'model_output' || !Array.isArray(typedStep.content)) continue;
+
+    for (const block of typedStep.content) {
+      if (!block || typeof block !== 'object') continue;
+      const typedBlock = block as { type?: string; annotations?: unknown[] };
+      if (typedBlock.type !== 'text' || !Array.isArray(typedBlock.annotations)) continue;
+
+      for (const ann of typedBlock.annotations) {
+        if (!ann || typeof ann !== 'object') continue;
+        const typedAnn = ann as { type?: string; url?: string; title?: string };
+        if (typedAnn.type !== 'url_citation' || typeof typedAnn.url !== 'string') continue;
+
+        try {
+          const parsed = new URL(typedAnn.url);
+          if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') continue;
+          const cleanUrl = parsed.toString();
+          if (seen.has(cleanUrl)) continue;
+          seen.add(cleanUrl);
+          sources.push({
+            url: cleanUrl,
+            title: typeof typedAnn.title === 'string' && typedAnn.title.trim() ? typedAnn.title.trim() : undefined,
+          });
+        } catch {
+          // Skip invalid URLs
+        }
+      }
+    }
+  }
+
+  return sources.slice(0, 6);
+};
+
+const extractJsonText = (rawText: string): string => {
+  const cleaned = rawText.trim().replace(/^```json\s*|^```\s*|\s*```$/g, '').trim();
+  if (cleaned.startsWith('{') && cleaned.endsWith('}')) {
+    return cleaned;
+  }
+  const firstBrace = cleaned.indexOf('{');
+  const lastBrace = cleaned.lastIndexOf('}');
+  if (firstBrace !== -1 && lastBrace > firstBrace) {
+    return cleaned.slice(firstBrace, lastBrace + 1);
+  }
+  return cleaned;
+};
+
+const WEB_SEARCH_INSTRUCTION = `
+
+Перед тем как указать цены (min_price, max_price, suggestedPrice), обязательно выполни поиск в интернете по названию книги, автору и году издания (Alib.ru, LibeX, Avito, Meshok, FindBook, Ozon). Опирайся на реально найденные предложения с учётом состояния книги. Не добавляй никаких ссылок или пояснений вне JSON-объекта.`;
+
 const extractErrorInfo = (err: unknown): { status?: number; message: string } => {
   if (err && typeof err === 'object') {
     const anyErr = err as { status?: number; statusCode?: number; code?: number; message?: string };
@@ -234,7 +291,8 @@ export const analyzeBookImage = async (
   condition: string,
   comment: string,
   modelName: string,
-  promptTemplate: string
+  promptTemplate: string,
+  useWebSearch: boolean = false
 ): Promise<BookAnalysisResult> => {
   const apiKey = getApiKey();
   if (!apiKey) {
@@ -249,6 +307,9 @@ export const analyzeBookImage = async (
   if (comment && comment.trim() !== '') {
     userPrompt += `\n\nОбрати внимание на комментарий пользователя: "${comment.trim()}"`;
   }
+  if (useWebSearch) {
+    userPrompt += WEB_SEARCH_INSTRUCTION;
+  }
 
   const optimizedFiles = await Promise.all(files.map(resizeImageForUpload));
   const imageBlocks = await Promise.all(optimizedFiles.map(fileToImageBlock));
@@ -262,33 +323,58 @@ export const analyzeBookImage = async (
   let lastStatus: number | undefined;
   let lastMessage = '';
 
+  const runInteraction = async (model: string, includeResponseFormat: boolean) => {
+    const requestPayload = {
+      model,
+      input: [
+        ...imageBlocks,
+        {
+          type: 'text' as const,
+          text: userPrompt,
+        },
+      ],
+      system_instruction: SYSTEM_INSTRUCTION,
+      ...(includeResponseFormat
+        ? {
+            response_format: {
+              type: 'text' as const,
+              mime_type: 'application/json',
+              schema: responseSchema,
+            },
+          }
+        : {}),
+      ...(useWebSearch ? { tools: [{ type: 'google_search' as const }] } : {}),
+      store: false,
+    };
+
+    return ai.interactions.create(requestPayload);
+  };
+
   for (let i = 0; i < modelsToTry.length; i++) {
     const currentModel = modelsToTry[i];
     try {
-      const interaction = await ai.interactions.create({
-        model: currentModel,
-        input: [
-          ...imageBlocks,
-          {
-            type: 'text',
-            text: userPrompt,
-          },
-        ],
-        system_instruction: SYSTEM_INSTRUCTION,
-        response_format: {
-          type: 'text',
-          mime_type: 'application/json',
-          schema: responseSchema,
-        },
-        store: false,
-      });
+      let interaction;
+      try {
+        interaction = await runInteraction(currentModel, true);
+      } catch (firstErr) {
+        const info = extractErrorInfo(firstErr);
+        const lower = info.message.toLowerCase();
+        const isSchemaWithToolError =
+          useWebSearch &&
+          info.status === 400 &&
+          (lower.includes('response_format') || lower.includes('schema') || lower.includes('json'));
+        if (!isSchemaWithToolError) {
+          throw firstErr;
+        }
+        interaction = await runInteraction(currentModel, false);
+      }
 
       const jsonText = interaction.output_text?.trim();
       if (!jsonText) {
         throw new Error('Пустой ответ от модели.');
       }
 
-      const cleanedJsonText = jsonText.replace(/^```json\s*|^\s*```|```\s*$/g, '');
+      const cleanedJsonText = extractJsonText(jsonText);
       const parsed = JSON.parse(cleanedJsonText) as Partial<BookAnalysisResult>;
 
       if (!parsed?.bookDetails || !parsed?.priceAnalysis || !parsed?.adContent) {
@@ -300,6 +386,13 @@ export const analyzeBookImage = async (
         parsed.bookDetails.title,
         parsed.bookDetails.author
       );
+
+      if (useWebSearch) {
+        const sources = extractPriceSources(interaction.steps);
+        if (sources.length > 0) {
+          parsed.priceAnalysis.sources = sources;
+        }
+      }
 
       return parsed as BookAnalysisResult;
     } catch (err) {

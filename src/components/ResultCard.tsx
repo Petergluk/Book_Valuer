@@ -26,6 +26,15 @@ const getSafeUrl = (rawUrl: string): string | null => {
   }
 };
 
+const getSourceLabel = (url: string, title?: string): string => {
+  if (title && title.trim()) return title.trim();
+  try {
+    return new URL(url).hostname.replace(/^www\./, '');
+  } catch {
+    return url;
+  }
+};
+
 const buildAdText = (result: BookAnalysisResult): string => {
   const { bookDetails, adContent } = result;
   const description = adContent.description.replace(/\\n/g, '\n');
@@ -100,6 +109,13 @@ export const ResultCard: React.FC<ResultCardProps> = ({ result, onReset, onBackT
   const [shareFeedback, setShareFeedback] = useState<string>('');
   const fullAdText = buildAdText(result);
   const safeFindbookUrl = getSafeUrl(priceAnalysis.findbookUrl);
+  const safeSources = (priceAnalysis.sources ?? [])
+    .map((source) => {
+      const safeUrl = getSafeUrl(source.url);
+      if (!safeUrl) return null;
+      return { url: safeUrl, label: getSourceLabel(safeUrl, source.title) };
+    })
+    .filter((item): item is { url: string; label: string } => item !== null);
 
   const handleShare = async () => {
     if (navigator.share) {
@@ -144,6 +160,28 @@ export const ResultCard: React.FC<ResultCardProps> = ({ result, onReset, onBackT
               Поиск на FindBook.ru
               <ExternalLinkIcon className="w-4 h-4" />
             </a>
+          )}
+          {safeSources.length > 0 && (
+            <div className="pt-3 border-t border-slate-200 dark:border-slate-700/80 space-y-2">
+              <p className="text-xs font-medium text-slate-500 dark:text-slate-400">
+                Найденные источники цен
+              </p>
+              <div className="flex flex-wrap items-center justify-center gap-x-4 gap-y-1.5">
+                {safeSources.map((source) => (
+                  <a
+                    key={source.url}
+                    href={source.url}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="inline-flex items-center gap-1 text-xs text-slate-600 dark:text-slate-300 hover:text-indigo-600 dark:hover:text-indigo-400 underline underline-offset-2 max-w-[240px]"
+                    title={source.url}
+                  >
+                    <span className="truncate">{source.label}</span>
+                    <ExternalLinkIcon className="w-3 h-3 shrink-0" />
+                  </a>
+                ))}
+              </div>
+            </div>
           )}
         </div>
 
